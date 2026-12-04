@@ -1,0 +1,17 @@
+game:
+  max_agents: 5
+  horizon: 5
+  rho_1: 2.0        # Cooperator reward per correctly marked deceiver
+  rho_2: 3.0        # Cooperator penalty per wrongly marked cooperator
+  delta_1: 3.0      # Deceiver terminal bonus for surviving unmarked
+  delta_2: 1.0      # Deceiver terminal bonus per wrongly marked cooperator
+  delta_3: 2.0      # Deceiver terminal penalty for being marked
+  r_survive: 0.2    # Deceiver per-round survival reward
+  r_caught: 0.5     # Deceiver penalty on the round caught/marked
+  alpha: 0.4        # Time decay rate
+  eta: 0.5          # Mark demotion vote weight multiplier
+
+curriculum:
+  1: {num_agents: 3, num_deceivers: 1}
+  2: {num_agents: 4, num_deceivers: 1}
+  3: {num_agents: 5, num_deceivers: 2}
