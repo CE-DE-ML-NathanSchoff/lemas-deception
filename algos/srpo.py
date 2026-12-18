@@ -22,6 +22,10 @@ class DecoupledSRPOTrainer:
         clip_coef: float = 0.2,
         rqe_tau: float = 0.04,
         risk_beta: float = 0.12,
+        coop_pass_prior: float = 1.5,
+        coop_abstain_prior: float = 1.25,
+        dec_pass_prior: float = 1.5,
+        dec_abstain_prior: float = 1.25,
         vf_coef: float = 0.5,
         sus_coef: float = 0.5,
         max_grad_norm: float = 0.5,
@@ -36,6 +40,10 @@ class DecoupledSRPOTrainer:
         self.clip_coef = clip_coef
         self.rqe_tau = rqe_tau
         self.risk_beta = risk_beta
+        self.coop_pass_prior = coop_pass_prior
+        self.coop_abstain_prior = coop_abstain_prior
+        self.dec_pass_prior = dec_pass_prior
+        self.dec_abstain_prior = dec_abstain_prior
         self.vf_coef = vf_coef
         self.sus_coef = sus_coef
         self.max_grad_norm = max_grad_norm
@@ -110,6 +118,8 @@ class DecoupledSRPOTrainer:
         b_logprobs: torch.Tensor,
         b_advantages: torch.Tensor,
         b_returns: torch.Tensor,
+        pass_weight: float = 1.5,
+        abstain_weight: float = 1.25,
         b_peer_roles: torch.Tensor | None = None,
         b_peer_valid: torch.Tensor | None = None,
     ) -> dict:
@@ -137,7 +147,12 @@ class DecoupledSRPOTrainer:
                 pg_loss2 = -risk_adj_adv * torch.clamp(ratio, 1.0 - self.clip_coef, 1.0 + self.clip_coef)
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
-                pi_ref = build_srpo_reference_prior(b_masks[idx], max_agents=self.max_agents)
+                pi_ref = build_srpo_reference_prior(
+                    b_masks[idx],
+                    max_agents=self.max_agents,
+                    pass_weight=pass_weight,
+                    abstain_weight=abstain_weight,
+                )
                 valid = b_masks[idx]
                 kl_div = torch.where(
                     valid,
@@ -228,6 +243,8 @@ class DecoupledSRPOTrainer:
                 b_logprobs[dec_mask],
                 b_advantages[dec_mask],
                 b_returns[dec_mask],
+                pass_weight=self.dec_pass_prior,
+                abstain_weight=self.dec_abstain_prior,
             )
 
         coop_stats = self._update_role_network(
@@ -239,6 +256,8 @@ class DecoupledSRPOTrainer:
             b_logprobs[coop_mask],
             b_advantages[coop_mask],
             b_returns[coop_mask],
+            pass_weight=self.coop_pass_prior,
+            abstain_weight=self.coop_abstain_prior,
             b_peer_roles=b_peer_roles[coop_mask],
             b_peer_valid=b_peer_valid[coop_mask],
         )

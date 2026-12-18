@@ -18,6 +18,10 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--rqe-tau", type=float, default=0.04)
     parser.add_argument("--risk-beta", type=float, default=0.12)
+    parser.add_argument("--coop-pass-prior", type=float, default=1.5, help="Cooperator PASS reference prior weight")
+    parser.add_argument("--coop-abstain-prior", type=float, default=1.25, help="Cooperator ABSTAIN reference prior weight")
+    parser.add_argument("--dec-pass-prior", type=float, default=1.5, help="Deceiver PASS reference prior weight")
+    parser.add_argument("--dec-abstain-prior", type=float, default=1.25, help="Deceiver ABSTAIN reference prior weight")
     parser.add_argument("--sus-coef", type=float, default=0.5, help="Option 1 CTDE suspicion head BCE weight")
     parser.add_argument("--voter-credit", type=float, default=0.5, help="Individual voter accountability weight [0, 1]")
     parser.add_argument(
@@ -42,7 +46,10 @@ def main():
     cfg = make_game_config(deceiver_type=args.deceiver_type, voter_credit=args.voter_credit)
     print(
         f"[Config] Deceiver={args.deceiver_type} (d1={cfg.delta_1}, d2={cfg.delta_2}, d3={cfg.delta_3}) | "
-        f"VoterCredit={cfg.voter_credit:.2f} | SusCoef={args.sus_coef:.2f}"
+        f"VoterCredit={cfg.voter_credit:.2f} | SusCoef={args.sus_coef:.2f} | "
+        f"Tau={args.rqe_tau:.3f} | Beta={args.risk_beta:.2f} | "
+        f"CoopPrior=({args.coop_pass_prior:.2f}, {args.coop_abstain_prior:.2f}) | "
+        f"DecPrior=({args.dec_pass_prior:.2f}, {args.dec_abstain_prior:.2f})"
     )
 
     vec_env = VectorizedSocialDeductionEnv(
@@ -59,6 +66,10 @@ def main():
         lr=args.lr,
         rqe_tau=args.rqe_tau,
         risk_beta=args.risk_beta,
+        coop_pass_prior=args.coop_pass_prior,
+        coop_abstain_prior=args.coop_abstain_prior,
+        dec_pass_prior=args.dec_pass_prior,
+        dec_abstain_prior=args.dec_abstain_prior,
         sus_coef=args.sus_coef,
         freeze_deceiver=args.freeze_deceiver,
         device=device,

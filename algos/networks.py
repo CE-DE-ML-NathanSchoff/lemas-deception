@@ -65,7 +65,13 @@ class MaskedActorCritic(nn.Module):
         return action, log_prob, entropy, value, dist.probs, sus_logits
 
 
-def build_srpo_reference_prior(action_mask: torch.Tensor, max_agents: int = 7) -> torch.Tensor:
+def build_srpo_reference_prior(
+    action_mask: torch.Tensor,
+    max_agents: int = 7,
+    pass_weight: float = 1.5,
+    abstain_weight: float = 1.25,
+    continue_weight: float = 1.25,
+) -> torch.Tensor:
     """
     Constructs a bounded-rationality reference prior pi_ref over valid phase actions.
     Computes PASS, ABSTAIN, and CONTINUE indices dynamically from max_agents.
@@ -75,9 +81,9 @@ def build_srpo_reference_prior(action_mask: torch.Tensor, max_agents: int = 7) -
     continue_idx = 3 * max_agents + 3
 
     prior_weights = torch.ones_like(action_mask, dtype=torch.float32)
-    prior_weights[..., pass_idx] = 1.5
-    prior_weights[..., abstain_idx] = 1.25
-    prior_weights[..., continue_idx] = 1.25
+    prior_weights[..., pass_idx] = pass_weight
+    prior_weights[..., abstain_idx] = abstain_weight
+    prior_weights[..., continue_idx] = continue_weight
 
     masked_weights = prior_weights * action_mask.float()
     return masked_weights / masked_weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
