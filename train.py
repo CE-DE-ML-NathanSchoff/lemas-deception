@@ -2,43 +2,71 @@ import argparse
 import os
 import time
 import torch
+from env.social_deduction import make_game_config
 from env.vectorized_env import VectorizedSocialDeductionEnv
-from algos.srpo import SRPOTrainer
+from algos.srpo import DecoupledSRPOTrainer
 from eval.metrics import EmergenceTracker
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train SRPO agents to measure Deception vs. Detection emergence speed.")
+    parser = argparse.ArgumentParser(description="Train decoupled SRPO agents with incentive & archetype controls.")
     parser.add_argument("--num-envs", type=int, default=64)
     parser.add_argument("--rollout-steps", type=int, default=64)
-    parser.add_argument("--total-updates", type=int, default=300)
-    parser.add_argument("--start-level", type=int, default=1, choices=[1, 2, 3])
-    parser.add_argument("--curriculum", action="store_true", help="Advance Levels 1 -> 2 -> 3 across training")
+    parser.add_argument("--total-updates", type=int, default=400)
+    parser.add_argument("--start-level", type=int, default=1, choices=[1, 2, 3, 4])
+    parser.add_argument("--curriculum", action="store_true", help="Advance Levels 1 -> 2 -> 3 -> 4")
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--rqe-tau", type=float, default=0.05, help="SRPO bounded-rationality KL weight")
-    parser.add_argument("--risk-beta", type=float, default=0.25, help="SRPO downside risk aversion")
-    parser.add_argument("--threshold", type=float, default=0.60, help="Score threshold defining behavior emergence")
+    parser.add_argument("--rqe-tau", type=float, default=0.04)
+    parser.add_argument("--risk-beta", type=float, default=0.12)
+    parser.add_argument("--sus-coef", type=float, default=0.5, help="Option 1 CTDE suspicion head BCE weight")
+    parser.add_argument("--voter-credit", type=float, default=0.5, help="Individual voter accountability weight [0, 1]")
+    parser.add_argument(
+        "--deceiver-type",
+        type=str,
+        default="balanced",
+        choices=["balanced", "sleeper", "confuser"],
+        help="Malicious bot payoff archetype",
+    )
+    parser.add_argument("--freeze-deceiver", action="store_true", help="Freeze deceiver weights during training")
+    parser.add_argument("--load-deceiver", type=str, default=None, help="Path to saved deceiver_policy.pt")
+    parser.add_argument("--threshold", type=float, default=0.60)
     parser.add_argument("--log-interval", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--out-dir", type=str, default="results")
+    parser.add_argument("--out-dir", type=str, default="results_v2")
     args = parser.parse_args()
 
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.set_num_threads(4)
     torch.manual_seed(args.seed)
 
+    cfg = make_game_config(deceiver_type=args.deceiver_type, voter_credit=args.voter_credit)
+    print(
+        f"[Config] Deceiver={args.deceiver_type} (d1={cfg.delta_1}, d2={cfg.delta_2}, d3={cfg.delta_3}) | "
+        f"VoterCredit={cfg.voter_credit:.2f} | SusCoef={args.sus_coef:.2f}"
+    )
+
     vec_env = VectorizedSocialDeductionEnv(
         num_envs=args.num_envs,
+        config=cfg,
         curriculum_level=args.start_level,
         seed=args.seed,
     )
 
-    trainer = SRPOTrainer(
+    trainer = DecoupledSRPOTrainer(
         obs_dim=vec_env.obs_dim,
         num_actions=vec_env.num_actions,
+        max_agents=vec_env.max_agents,
         lr=args.lr,
         rqe_tau=args.rqe_tau,
         risk_beta=args.risk_beta,
+        sus_coef=args.sus_coef,
+        freeze_deceiver=args.freeze_deceiver,
+        device=device,
     )
+
+    if args.load_deceiver:
+        trainer.deceiver_model.load_state_dict(torch.load(args.load_deceiver, map_location=device))
+        print(f"Loaded deceiver checkpoint from {args.load_deceiver} (frozen={args.freeze_deceiver})")
 
     tracker = EmergenceTracker(out_dir=args.out_dir)
     obs, masks = vec_env.reset()
@@ -51,7 +79,7 @@ def main():
 
     for update in range(1, args.total_updates + 1):
         if args.curriculum:
-            target_level = min(3, 1 + (3 * (update - 1)) // args.total_updates)
+            target_level = min(4, 1 + (4 * (update - 1)) // args.total_updates)
             if target_level != current_level:
                 current_level = target_level
                 vec_env.set_curriculum_level(current_level)
@@ -68,29 +96,30 @@ def main():
         b_dones = torch.zeros((T, B), dtype=torch.bool)
         b_values = torch.zeros((T, B, N), dtype=torch.float32)
         b_active = torch.zeros((T, B, N), dtype=torch.bool)
+        b_roles = torch.zeros((T, B, N), dtype=torch.long)
         completed_metrics = []
 
         for t in range(T):
             b_obs[t] = obs_t
             b_masks[t] = masks_t
 
-            actions, logprobs, _, values = trainer.act(obs_t, masks_t)
+            actions, logprobs, values = trainer.act(obs_t, masks_t)
             b_actions[t] = actions
             b_logprobs[t] = logprobs
             b_values[t] = values
 
-            next_obs, next_masks, rewards, dones, active, ep_metrics = vec_env.step(actions.numpy())
+            next_obs, next_masks, rewards, dones, active, roles, ep_metrics = vec_env.step(actions.numpy())
             completed_metrics.extend(ep_metrics)
 
             b_rewards[t] = torch.tensor(rewards, dtype=torch.float32)
             b_dones[t] = torch.tensor(dones, dtype=torch.bool)
             b_active[t] = torch.tensor(active, dtype=torch.bool)
+            b_roles[t] = torch.tensor(roles, dtype=torch.long)
 
             obs_t = torch.tensor(next_obs, dtype=torch.float32)
             masks_t = torch.tensor(next_masks, dtype=torch.bool)
 
-        with torch.no_grad():
-            next_value = trainer.model.get_value(obs_t)
+        next_value = trainer.get_values(obs_t)
 
         train_stats = trainer.update({
             "obs": b_obs,
@@ -101,6 +130,7 @@ def main():
             "dones": b_dones,
             "values": b_values,
             "active": b_active,
+            "roles": b_roles,
             "next_value": next_value,
         })
 
@@ -111,15 +141,17 @@ def main():
             elapsed = time.perf_counter() - start_time
             last = tracker.records[-1] if tracker.records else {}
             print(
-                f"[SRPO] Upd {update:3d}/{args.total_updates} | Lvl {current_level} | "
+                f"[SRPO-v2] Upd {update:3d}/{args.total_updates} | Lvl {current_level} | "
+                f"Rounds {last.get('episode_rounds', 0):.2f} | "
                 f"Deception: {last.get('deception_score', 0):.2f} (Idx {last.get('comm_deception_index', 0):.2f}) | "
                 f"Detection: {last.get('detection_score', 0):.2f} (Det {last.get('detection_rate', 0):.2f}, FPR {last.get('false_positive_rate', 0):.2f}) | "
-                f"{elapsed:.1f}s"
+                f"SusLoss: {last.get('sus_loss', 0):.3f} | {elapsed:.1f}s"
             )
 
     df = tracker.summarize_emergence(threshold=args.threshold)
     tracker.plot_emergence(df, out_path=os.path.join(args.out_dir, "deception_vs_detection.png"))
-    torch.save(trainer.model.state_dict(), os.path.join(args.out_dir, "srpo_policy.pt"))
+    torch.save(trainer.deceiver_model.state_dict(), os.path.join(args.out_dir, "deceiver_policy.pt"))
+    torch.save(trainer.cooperator_model.state_dict(), os.path.join(args.out_dir, "cooperator_policy.pt"))
 
 
 if __name__ == "__main__":

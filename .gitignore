@@ -8,3 +8,18 @@ __pycache__/
 .idea/
 *.log
 .DS_Store
+
+# Build & packaging artifacts
+*.egg-info/
+
+# Model checkpoints & large binaries
+*.pt
+*.pth
+*.ckpt
+
+# Experiment outputs (remove results*/ if you want CSVs and plots tracked)
+
+checkpoints/
+
+# Windows clutter
+Thumbs.db

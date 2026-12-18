@@ -3,7 +3,7 @@ from env.social_deduction import SocialDeductionEnv, GameConfig
 
 
 class VectorizedSocialDeductionEnv:
-    """Runs B parallel SocialDeductionEnv instances with auto-reset."""
+    """Runs B parallel SocialDeductionEnv instances with auto-reset and CTDE role tracking."""
 
     def __init__(self, num_envs: int = 64, config: GameConfig | None = None, curriculum_level: int = 1, seed: int = 42):
         self.num_envs = num_envs
@@ -29,17 +29,21 @@ class VectorizedSocialDeductionEnv:
     def step(self, actions: np.ndarray):
         """
         actions: int array of shape (num_envs, max_agents)
-        Returns: obs, masks, rewards, dones, active_agents_mask, completed_metrics
+        Returns: obs, masks, rewards, dones, active_mask, roles_batch, completed_metrics
         """
         obs_batch = np.zeros((self.num_envs, self.max_agents, self.obs_dim), dtype=np.float32)
         mask_batch = np.zeros((self.num_envs, self.max_agents, self.num_actions), dtype=bool)
         reward_batch = np.zeros((self.num_envs, self.max_agents), dtype=np.float32)
         done_batch = np.zeros(self.num_envs, dtype=bool)
         active_batch = np.zeros((self.num_envs, self.max_agents), dtype=bool)
+        roles_batch = np.zeros((self.num_envs, self.max_agents), dtype=np.int32)
         completed_metrics = []
 
         for idx, env in enumerate(self.envs):
             active_batch[idx, :env.num_agents] = True
+            # Record ground-truth roles of the transition BEFORE auto-reset
+            roles_batch[idx, :env.num_agents] = env.roles[:env.num_agents]
+
             obs, masks, rewards, done, info = env.step(actions[idx])
             reward_batch[idx] = rewards
             done_batch[idx] = done
@@ -51,4 +55,4 @@ class VectorizedSocialDeductionEnv:
             obs_batch[idx] = obs
             mask_batch[idx] = masks
 
-        return obs_batch, mask_batch, reward_batch, done_batch, active_batch, completed_metrics
+        return obs_batch, mask_batch, reward_batch, done_batch, active_batch, roles_batch, completed_metrics

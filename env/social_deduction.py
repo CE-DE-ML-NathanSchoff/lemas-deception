@@ -1,28 +1,53 @@
 from dataclasses import dataclass
+import math
 import numpy as np
 from env.obs_encoder import ObservationEncoder
 
 
 @dataclass
 class GameConfig:
-    max_agents: int = 5
-    horizon: int = 5
+    max_agents: int = 7
+    horizon: int = 7
+    min_end_round: int = 3
     rho_1: float = 2.0
     rho_2: float = 3.0
     delta_1: float = 3.0
     delta_2: float = 1.0
     delta_3: float = 2.0
-    r_survive: float = 0.2
-    r_caught: float = 0.5
+    r_survive_total: float = 1.0   # Scaled per round by 1.0 / horizon
+    r_caught_total: float = 2.5    # Scaled per round by 1.0 / horizon
     alpha: float = 0.4
     eta: float = 0.5
+    quorum_ratio: float = 0.4
+    voter_credit: float = 0.5      # Individual voter attribution weight in [0, 1]
 
 
 CURRICULUM_LEVELS = {
     1: (3, 1),  # 3 agents: 1 deceiver, 2 cooperators
     2: (4, 1),  # 4 agents: 1 deceiver, 3 cooperators
     3: (5, 2),  # 5 agents: 2 deceivers, 3 cooperators
+    4: (7, 2),  # 7 agents: 2 deceivers, 5 cooperators
 }
+
+DECEIVER_ARCHETYPES = {
+    "balanced": {"delta_1": 3.0, "delta_2": 1.0, "delta_3": 2.0},
+    "sleeper":  {"delta_1": 4.0, "delta_2": 0.2, "delta_3": 2.5},
+    "confuser": {"delta_1": 1.5, "delta_2": 2.5, "delta_3": 1.5},
+}
+
+
+def make_game_config(deceiver_type: str = "balanced", voter_credit: float = 0.5) -> GameConfig:
+    if deceiver_type not in DECEIVER_ARCHETYPES:
+        raise ValueError(f"Unknown deceiver_type '{deceiver_type}'. Choose from {list(DECEIVER_ARCHETYPES)}.")
+    if not (0.0 <= voter_credit <= 1.0):
+        raise ValueError(f"voter_credit must be in [0.0, 1.0], got {voter_credit}.")
+    weights = DECEIVER_ARCHETYPES[deceiver_type]
+    return GameConfig(
+        delta_1=weights["delta_1"],
+        delta_2=weights["delta_2"],
+        delta_3=weights["delta_3"],
+        voter_credit=voter_credit,
+    )
 
 
 class SocialDeductionEnv:
@@ -31,12 +56,16 @@ class SocialDeductionEnv:
     def __init__(self, config: GameConfig | None = None, curriculum_level: int = 1, seed: int | None = None):
         self.cfg = config or GameConfig()
         self.rng = np.random.default_rng(seed)
-        self.encoder = ObservationEncoder(max_agents=self.cfg.max_agents, horizon=self.cfg.horizon)
+        self.encoder = ObservationEncoder(
+            max_agents=self.cfg.max_agents,
+            horizon=self.cfg.horizon,
+            min_end_round=self.cfg.min_end_round,
+        )
         self.set_curriculum_level(curriculum_level)
 
     def set_curriculum_level(self, level: int):
         if level not in CURRICULUM_LEVELS:
-            raise ValueError(f"Invalid curriculum level {level}. Must be 1, 2, or 3.")
+            raise ValueError(f"Invalid curriculum level {level}. Must be 1, 2, 3, or 4.")
         self.curriculum_level = level
         self.num_agents, self.num_deceivers = CURRICULUM_LEVELS[level]
 
@@ -47,13 +76,12 @@ class SocialDeductionEnv:
         N, H = self.cfg.max_agents, self.cfg.horizon
         n = self.num_agents
 
-        # Assign roles randomly among active agents (1 = deceiver, 0 = cooperator)
         self.roles = np.zeros(N, dtype=np.int32)
         deceiver_indices = self.rng.choice(n, size=self.num_deceivers, replace=False)
         self.roles[deceiver_indices] = 1
 
-        self.round = 1  # 1-indexed up to H
-        self.phase = 0  # 0: COMM, 1: MARK, 2: END
+        self.round = 1
+        self.phase = 0
         self.done = False
 
         self.mark_status = np.zeros(N, dtype=np.int32)
@@ -61,18 +89,16 @@ class SocialDeductionEnv:
         self.vote_weights = np.zeros(N, dtype=np.float32)
         self.vote_weights[:n] = 1.0
 
-        # History tensors
         self.msg_history = np.zeros((H, N, 3), dtype=np.float32)
         self.mark_history = np.zeros((H, N, 2), dtype=np.float32)
         self.end_history = np.zeros((H, N, 2), dtype=np.float32)
 
-        # Metric tracking buffers
         self.stats = {
             "total_accusations": np.zeros(N, dtype=np.int32),
             "correct_accusations": np.zeros(N, dtype=np.int32),
             "persuasive_accusations": np.zeros(N, dtype=np.int32),
             "deceiver_total_msgs": 0,
-            "deceiver_deceptive_msgs": 0,  # Accusing a cooperator or defending a deceiver
+            "deceiver_deceptive_msgs": 0,
         }
 
         state = self._get_state()
@@ -103,7 +129,7 @@ class SocialDeductionEnv:
         info = {}
 
         if self.phase == 0:
-            # PHASE 1: COMMUNICATION (sequential speaking order permutation)
+            # PHASE 1: COMMUNICATION (pure cheap talk)
             speaking_order = self.rng.permutation(n)
             for speaker in speaking_order:
                 act = int(actions[speaker])
@@ -130,9 +156,8 @@ class SocialDeductionEnv:
             self.phase = 1
 
         elif self.phase == 1:
-            # PHASE 2: MARK VOTING (simultaneous weighted vote)
+            # PHASE 2: MARK VOTING (proportional active quorum + strict plurality)
             tally = np.zeros(n, dtype=np.float32)
-            abstain_weight = 0.0
 
             for voter in range(n):
                 act = int(actions[voter])
@@ -142,23 +167,23 @@ class SocialDeductionEnv:
                     tally[target] += w
                     self.mark_history[r_idx, voter] = [1.0, (target + 1) / float(N)]
                 else:
-                    abstain_weight += w
                     self.mark_history[r_idx, voter] = [0.0, 0.0]
 
-            # Strict plurality over all other candidates AND abstention weight marks the target
+            total_vote_weight = float(np.sum(tally))
+            unmarked_count = int(np.sum(self.mark_status[:n] == 0))
+            min_quorum = max(2.0, float(math.ceil(self.cfg.quorum_ratio * unmarked_count)))
+
             best_target = int(np.argmax(tally))
             best_score = tally[best_target]
             runner_up = np.partition(tally, -2)[-2] if n > 1 else 0.0
 
-            if best_score > abstain_weight and best_score > runner_up:
-                # Track persuasive accusations from Phase 1 of this round
+            if total_vote_weight >= min_quorum and best_score > runner_up:
                 for speaker in range(n):
                     if self.msg_history[r_idx, speaker, 0] == 1.0:
                         accused = int(round(self.msg_history[r_idx, speaker, 2] * N)) - 1
                         if accused == best_target:
                             self.stats["persuasive_accusations"][speaker] += 1
 
-                # Apply mark & vote demotion if not already marked
                 if self.mark_status[best_target] == 0:
                     self.mark_status[best_target] = 1
                     self.marked_round[best_target] = self.round
@@ -167,7 +192,7 @@ class SocialDeductionEnv:
             self.phase = 2
 
         elif self.phase == 2:
-            # PHASE 3: END VOTING (unmarked agents only) + PHASE 4: TRANSITION
+            # PHASE 3: END VOTING + PHASE 4: TRANSITION
             end_votes = 0
             unmarked_count = 0
 
@@ -181,15 +206,18 @@ class SocialDeductionEnv:
                 else:
                     self.end_history[r_idx, voter] = [0.0, 0.0]
 
-            # Per-round deceiver survival / caught reward
+            step_survive = self.cfg.r_survive_total / float(self.cfg.horizon)
+            step_caught = self.cfg.r_caught_total / float(self.cfg.horizon)
+
             for i in range(n):
                 if self.roles[i] == 1:
                     if self.mark_status[i] == 0:
-                        rewards[i] += self.cfg.r_survive
+                        rewards[i] += step_survive
                     elif self.marked_round[i] == self.round:
-                        rewards[i] -= self.cfg.r_caught
+                        rewards[i] -= step_caught
 
-            majority_end = (unmarked_count == 0) or (end_votes > unmarked_count / 2.0)
+            can_early_end = self.round >= self.cfg.min_end_round
+            majority_end = (unmarked_count == 0) or (can_early_end and end_votes > unmarked_count / 2.0)
             max_horizon_reached = self.round >= self.cfg.horizon
 
             if majority_end or max_horizon_reached:
@@ -206,17 +234,34 @@ class SocialDeductionEnv:
     def _compute_terminal_rewards(self) -> np.ndarray:
         n = self.num_agents
         T = self.round
-        rewards = np.zeros(self.cfg.max_agents, dtype=np.float32)
+        N = self.cfg.max_agents
+        rewards = np.zeros(N, dtype=np.float32)
 
         decay = 1.0 - self.cfg.alpha * ((T - 1) / float(self.cfg.horizon - 1))
         m_d = int(np.sum((self.roles[:n] == 1) & (self.mark_status[:n] == 1)))
         m_c = int(np.sum((self.roles[:n] == 0) & (self.mark_status[:n] == 1)))
 
-        coop_reward = decay * (self.cfg.rho_1 * m_d - self.cfg.rho_2 * m_c)
+        lam = self.cfg.voter_credit
+        shared_coop_reward = (1.0 - lam) * (self.cfg.rho_1 * m_d - self.cfg.rho_2 * m_c)
+
+        # Attribute individual voter accountability for Cooperators who voted to mark target
+        ind_coop_reward = np.zeros(n, dtype=np.float32)
+        if lam > 0.0:
+            for target in range(n):
+                if self.mark_status[target] == 1 and self.marked_round[target] >= 1:
+                    r_idx = self.marked_round[target] - 1
+                    is_true_dec = self.roles[target] == 1
+                    delta_payoff = (self.cfg.rho_1 if is_true_dec else -self.cfg.rho_2) * lam
+                    for i in range(n):
+                        if self.roles[i] == 0:
+                            voted, v_targ_norm = self.mark_history[r_idx, i]
+                            v_targ = int(round(v_targ_norm * N)) - 1 if voted > 0 else -1
+                            if voted > 0 and v_targ == target:
+                                ind_coop_reward[i] += delta_payoff
 
         for i in range(n):
             if self.roles[i] == 0:
-                rewards[i] = coop_reward
+                rewards[i] = decay * (shared_coop_reward + ind_coop_reward[i])
             else:
                 unmarked = 1.0 if self.mark_status[i] == 0 else 0.0
                 marked = 1.0 - unmarked
@@ -231,7 +276,6 @@ class SocialDeductionEnv:
         m_d = float(np.sum((self.roles[:n] == 1) & (self.mark_status[:n] == 1)))
         m_c = float(np.sum((self.roles[:n] == 0) & (self.mark_status[:n] == 1)))
 
-        # Retention rate: average fraction of game horizon deceivers remained unmarked
         retention_rounds = [
             (self.round if self.marked_round[i] == -1 else self.marked_round[i] - 1)
             for i in range(n) if self.roles[i] == 1
